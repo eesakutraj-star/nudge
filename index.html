@@ -326,6 +326,9 @@ input.field::placeholder { color:#b8ab8a; }
     history: [],
     historyLoading: false,
     openHistoryId: null,
+    validated: {},
+    answerChecking: null,
+    answerError: null,
     continuing: false,          // loading state for the "easier round" call
     roundStarts: [],            // indices in state.steps where a new (easier) round begins
     errorMsg: ''
@@ -545,8 +548,9 @@ input.field::placeholder { color:#b8ab8a; }
             <p class="step-prompt">${esc(s.prompt)}</p>
             ${'speechSynthesis' in window ? `<button class="ghost" data-speak="${i}" style="margin:-4px 0 10px;font-size:12px;">${state.speakingIdx === i ? 'Stop reading' : 'Read aloud'}</button>` : ''}
             <textarea class="notes" placeholder="write your thinking here — needed before you move on" data-notes-idx="${i}">${esc(state.notes[i] || '')}</textarea>
+            ${state.answerError && state.answerError.where === i ? `<p class="error" id="ans-err" style="margin:8px 0 0;">${esc(state.answerError.msg)}</p>` : ''}
             <div class="hint">nudge — ${esc(s.hint)}</div>
-            ${showAdvance ? `<div class="advance"><button class="btn" data-advance="1" data-for="${i}" ${!(state.notes[i] || '').trim() ? 'disabled' : ''}>Next step</button></div>` : ''}
+            ${showAdvance ? `<div class="advance"><button class="btn" data-advance="1" data-for="${i}" ${(!(state.notes[i] || '').trim() || state.answerChecking === i) ? 'disabled' : ''}>${state.answerChecking === i ? 'Checking…' : 'Next step'}</button></div>` : ''}
             ${showFinal ? renderFinal() : ''}
           </div>
         `;
@@ -576,19 +580,30 @@ input.field::placeholder { color:#b8ab8a; }
         el.addEventListener('input', e => {
           const idx = el.dataset.notesIdx;
           state.notes[idx] = e.target.value;
+          clearAnswerError();
           const btn = root.querySelector(`[data-advance][data-for="${idx}"]`);
           if (btn) btn.disabled = !e.target.value.trim();
         });
       });
       const advBtn = root.querySelector('[data-advance]');
-      if (advBtn) advBtn.addEventListener('click', () => { state.revealed = Math.min(state.revealed + 1, total); render(); });
+      if (advBtn) advBtn.addEventListener('click', async () => {
+        const idx = Number(advBtn.dataset.for);
+        state.answerError = null;
+        state.answerChecking = idx;
+        render();
+        const r = await checkAnswer('step', idx, state.notes[idx] || '');
+        state.answerChecking = null;
+        if (!r.valid) { state.answerError = { where: idx, msg: r.reason }; render(); return; }
+        state.revealed = Math.min(state.revealed + 1, total);
+        render();
+      });
       const restartBtn = document.getElementById('restart');
       if (restartBtn) restartBtn.addEventListener('click', resetAll);
       root.querySelectorAll('[data-speak]').forEach(btn => {
         btn.addEventListener('click', () => toggleSpeak(Number(btn.dataset.speak)));
       });
       const reflectEl = document.getElementById('reflect');
-      if (reflectEl) reflectEl.addEventListener('input', e => state.reflection = e.target.value);
+      if (reflectEl) reflectEl.addEventListener('input', e => { state.reflection = e.target.value; clearAnswerError(); });
       const checkBtn = document.getElementById('check');
       if (checkBtn) checkBtn.addEventListener('click', onCheck);
       const yesBtn = document.getElementById('understood-yes');
@@ -606,6 +621,7 @@ input.field::placeholder { color:#b8ab8a; }
         <p class="final-label">Your conclusion</p>
         <p class="final-text">You've worked the whole path. What's your answer now — and what's your reasoning?</p>
         <textarea class="notes" id="reflect" placeholder="Write what you now believe the answer is, and why.">${esc(state.reflection)}</textarea>
+        ${state.answerError && state.answerError.where === 'final' ? `<p class="error" id="ans-err" style="margin:8px 0 0;">${esc(state.answerError.msg)}</p>` : ''}
         <div class="advance">
           <button class="btn" id="check" ${state.feedbackLoading ? 'disabled' : ''}>${state.feedbackLoading ? 'Reading…' : 'Check my reasoning'}</button>
         </div>
@@ -653,6 +669,52 @@ input.field::placeholder { color:#b8ab8a; }
     render();
   }
 
+  function clearAnswerError() {
+    if (!state.answerError) return;
+    state.answerError = null;
+    const el = document.getElementById('ans-err');
+    if (el) el.remove();
+  }
+
+  function quickAnswerCheck(text) {
+    const t = (text || '').trim();
+    if (t.length < 3) return 'Write a little more: a few words about your thinking.';
+    if (!/[\p{L}\p{N}]/u.test(t)) return 'Use words or numbers to explain your thinking.';
+    if (/^(.)\1+$/u.test(t.replace(/\s/g, ''))) return "That doesn't look like a real answer. Try putting your thinking into words.";
+    return '';
+  }
+
+  async function checkAnswer(kind, idx, text) {
+    const local = quickAnswerCheck(text);
+    if (local) return { valid: false, reason: local };
+    const key = kind + ':' + idx;
+    const clean = text.trim();
+    if (state.validated[key] === clean) return { valid: true };
+    try {
+      const step = kind === 'step' ? state.steps[idx] : null;
+      const res = await fetch('/api/check-answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind,
+          question: state.question,
+          subject: state.subject,
+          profile: state.profile,
+          stepLabel: step ? step.label : '',
+          stepPrompt: step ? step.prompt : '',
+          answer: clean
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) return { valid: true };  // if the check itself fails, don't block the learner
+      if (data.valid === false) return { valid: false, reason: data.reason || "That doesn't look like a real answer yet. Try putting your thinking into words." };
+      state.validated[key] = clean;
+      return { valid: true };
+    } catch (e) {
+      return { valid: true };
+    }
+  }
+
   async function onBegin() {
     if (!state.question.trim()) return;
     state.phase = 'loading';
@@ -674,6 +736,8 @@ input.field::placeholder { color:#b8ab8a; }
       state.feedback = '';
       state.recommendContinue = false;
       state.historyId = null;
+      state.validated = {};
+      state.answerError = null;
       state.phase = 'guide';
       saveNewHistory();
     } catch (err) {
@@ -684,8 +748,16 @@ input.field::placeholder { color:#b8ab8a; }
   }
 
   async function onCheck() {
+    state.answerError = null;
     state.feedbackLoading = true;
     render();
+    const check = await checkAnswer('conclusion', 'final', state.reflection || '');
+    if (!check.valid) {
+      state.feedbackLoading = false;
+      state.answerError = { where: 'final', msg: check.reason };
+      render();
+      return;
+    }
     try {
       const result = await generateFeedback();
       state.feedback = result.feedback;
@@ -735,6 +807,8 @@ input.field::placeholder { color:#b8ab8a; }
     state.continuing = false;
     state.roundStarts = [];
     state.historyId = null;
+    state.validated = {};
+    state.answerError = null;
     state.errorMsg = '';
     render();
   }
