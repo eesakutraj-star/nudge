@@ -1,6 +1,42 @@
+const SUPABASE_URL = 'https://aunhlgtpzepefxschexm.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_NlA5TYnOK1PgFEnjqtzFlw_io98Jze4';
+
+// Confirms the request comes from a signed-in person, using the sign-in token the app sends.
+async function verifyUser(req) {
+  const header = (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) return null;
+  try {
+    const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}` }
+    });
+    if (!r.ok) return null;
+    const u = await r.json();
+    return u && u.id ? { token, id: u.id } : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Calls a function in the Supabase database as this person.
+async function rpc(name, token) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${token}` },
+    body: '{}'
+  });
+  if (!r.ok) throw new Error('allowance service ' + r.status);
+  return await r.json();
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const user = await verifyUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please sign in to use Nudge.', signInRequired: true });
   }
 
   const { question, profile, subject } = req.body || {};
@@ -18,6 +54,20 @@ export default async function handler(req, res) {
   const wordLike = trimmedQuestion.match(/[a-zA-Z]{2,}/g) || [];
   if (wordLike.length < 1) {
     return res.status(200).json({ valid: false, reason: "That doesn't look like a real question — mind rephrasing it in words?" });
+  }
+
+  // Free allowance: stop here if the person has used all their free questions.
+  try {
+    const status = await rpc('quota_status', user.token);
+    if (!status.allowed) {
+      return res.status(402).json({
+        limitReached: true,
+        error: 'You have used all your free questions.',
+        quota: { used: status.used, limit: status.limit, paid: !!status.paid }
+      });
+    }
+  } catch (e) {
+    return res.status(503).json({ error: "Couldn't check your free question allowance just now. Try again in a moment." });
   }
 
   const country = (profile && profile.country) ? String(profile.country).slice(0, 80) : '';
@@ -92,7 +142,23 @@ Respond with ONLY raw JSON, no markdown fences, no preamble, matching exactly th
       return res.status(502).json({ error: 'The guide came back incomplete' });
     }
 
-    return res.status(200).json(parsed);
+    // Only a guide that was actually produced counts as one of the free questions.
+    let quota = null;
+    try {
+      const used = await rpc('use_question', user.token);
+      if (!used.allowed) {
+        return res.status(402).json({
+          limitReached: true,
+          error: 'You have used all your free questions.',
+          quota: { used: used.used, limit: used.limit, paid: !!used.paid }
+        });
+      }
+      quota = { used: used.used, limit: used.limit, paid: !!used.paid };
+    } catch (e) {
+      return res.status(503).json({ error: "Couldn't update your free question allowance just now. Try again in a moment." });
+    }
+
+    return res.status(200).json({ ...parsed, quota });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Unknown error' });
   }
