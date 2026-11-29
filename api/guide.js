@@ -29,6 +29,17 @@ async function rpc(name, token) {
   return await r.json();
 }
 
+// Google's AI sometimes says "busy" for a moment. Try again a couple of times before giving up.
+async function geminiFetch(url, options) {
+  let r;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    r = await fetch(url, options);
+    if (r.status !== 503 && r.status !== 429) return r;
+    if (attempt < 2) await new Promise(res => setTimeout(res, 1200 * (attempt + 1)));
+  }
+  return r;
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -103,7 +114,7 @@ Respond with ONLY raw JSON, no markdown fences, no preamble, matching exactly th
   }
 
   try {
-    const r = await fetch(
+    const r = await geminiFetch(
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent',
       {
         method: 'POST',
