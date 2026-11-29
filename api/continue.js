@@ -1,6 +1,31 @@
+const SUPABASE_URL = 'https://aunhlgtpzepefxschexm.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_NlA5TYnOK1PgFEnjqtzFlw_io98Jze4';
+
+// Confirms the request comes from a signed-in person, using the sign-in token the app sends.
+async function verifyUser(req) {
+  const header = (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) return null;
+  try {
+    const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}` }
+    });
+    if (!r.ok) return null;
+    const u = await r.json();
+    return u && u.id ? { token, id: u.id } : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const user = await verifyUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please sign in to use Nudge.', signInRequired: true });
   }
 
   const { question, profile, subject, priorSteps, notes, reflection, feedback } = req.body || {};
