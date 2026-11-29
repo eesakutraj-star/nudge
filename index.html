@@ -326,6 +326,7 @@ input.field::placeholder { color:#b8ab8a; }
     history: [],
     historyLoading: false,
     openHistoryId: null,
+    quota: null,
     validated: {},
     answerChecking: null,
     answerError: null,
@@ -342,49 +343,66 @@ input.field::placeholder { color:#b8ab8a; }
     return String(str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
-  async function generateGuide(question) {
-    const res = await fetch('/api/guide', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question, profile: state.profile, subject: state.subject })
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error((data.error || 'Request failed') + (data.detail ? ': ' + String(data.detail).slice(0,200) : ''));
-    return data;
+  // Sends a request to our server with the signed-in person's token attached.
+  async function authedFetch(url, body) {
+    let token = '';
+    try {
+      const sess = sb ? await sb.auth.getSession() : null;
+      token = (sess && sess.data && sess.data.session && sess.data.session.access_token) || '';
+    } catch (e) {}
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    return fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
   }
 
+  function failFrom(res, data) {
+    const err = new Error((data.error || 'Request failed') + (data.detail ? ': ' + String(data.detail).slice(0,200) : ''));
+    if (res.status === 402 && data.limitReached) { err.limit = true; err.quota = data.quota || null; }
+    if (res.status === 401) err.signIn = true;
+    return err;
+  }
+
+  async function refreshQuota() {
+    if (!sb || !state.user) { state.quota = null; return; }
+    try {
+      const r = await sb.rpc('quota_status');
+      if (r && r.data && typeof r.data.limit === 'number') {
+        state.quota = { used: r.data.used, limit: r.data.limit, paid: !!r.data.paid };
+        if (state.phase === 'intro') render();
+      }
+    } catch (e) {}
+  }
+
+  async function generateGuide(question) {
+    const res = await authedFetch('/api/guide', { question, profile: state.profile, subject: state.subject });
+    const data = await res.json();
+    if (!res.ok) throw failFrom(res, data);
+    return data;
+  }
   async function generateFeedback() {
-    const res = await fetch('/api/feedback', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        question: state.question,
-        steps: state.steps,
-        notes: state.notes,
-        reflection: state.reflection
-      })
+    const res = await authedFetch('/api/feedback', {
+      question: state.question,
+      steps: state.steps,
+      notes: state.notes,
+      reflection: state.reflection
     });
     const data = await res.json();
-    if (!res.ok) throw new Error((data.error || 'Request failed') + (data.detail ? ': ' + String(data.detail).slice(0,200) : ''));
+    if (!res.ok) throw failFrom(res, data);
     return data;
   }
 
   async function generateContinuation() {
-    const res = await fetch('/api/continue', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        question: state.question,
-        profile: state.profile,
-        subject: state.subject,
-        priorSteps: state.steps,
-        notes: state.notes,
-        reflection: state.reflection,
-        feedback: state.feedback
-      })
+    const res = await authedFetch('/api/continue', {
+      question: state.question,
+      profile: state.profile,
+      subject: state.subject,
+      priorSteps: state.steps,
+      notes: state.notes,
+      reflection: state.reflection,
+      feedback: state.feedback
     });
     const data = await res.json();
-    if (!res.ok) throw new Error((data.error || 'Request failed') + (data.detail ? ': ' + String(data.detail).slice(0,200) : ''));
+    if (!res.ok) throw failFrom(res, data);
     return data;
   }
 
@@ -392,6 +410,15 @@ input.field::placeholder { color:#b8ab8a; }
     if (state.phase === 'auth') renderAuth();
     else if (state.phase === 'history') renderHistory();
     else { renderMain(); addAccountBar(); }
+  }
+
+  function quotaLine() {
+    const q = state.quota;
+    if (!state.user) return `<p class="info" style="color:var(--text-paper-dim);">Sign up free to get 10 questions.</p>`;
+    if (!q) return '';
+    if (q.paid) return '';
+    const left = Math.max(0, q.limit - q.used);
+    return `<p class="info" style="color:var(--text-paper-dim);">${left} of ${q.limit} free question${q.limit === 1 ? '' : 's'} left</p>`;
   }
 
   function renderMain() {
@@ -501,6 +528,26 @@ input.field::placeholder { color:#b8ab8a; }
       return;
     }
 
+    if (state.phase === 'paywall') {
+      const lim = (state.quota && state.quota.limit) || 10;
+      root.innerHTML = `
+        <p class="eyebrow">Nudge — free questions used</p>
+        <h1 class="title">You've used your ${lim} free questions.</h1>
+        <p class="sub">That's the end of the free allowance. Paid plans are coming soon, and this is where you'll be able to carry on. Everything you've saved is still in your history.</p>
+        <div class="card">
+          <p class="label">Coming soon</p>
+          <p style="margin:0 0 6px;font-size:17px;line-height:1.5;">Unlimited questions with a Nudge plan. Payments aren't switched on yet, so there's nothing to buy today.</p>
+        </div>
+        <div class="btn-row" style="margin-left:0;display:flex;gap:18px;align-items:center;flex-wrap:wrap;">
+          <button class="btn on-dark" id="pw-history">See my history</button>
+          <button class="ghost" id="pw-back" style="color:var(--text-paper-dim);">Back</button>
+        </div>
+      `;
+      document.getElementById('pw-history').addEventListener('click', openHistory);
+      document.getElementById('pw-back').addEventListener('click', () => { state.phase = 'intro'; render(); });
+      return;
+    }
+
     if (state.phase === 'intro' || state.phase === 'loading') {
       root.innerHTML = `
         <p class="eyebrow">Nudge — a guide, not an answer</p>
@@ -522,6 +569,7 @@ input.field::placeholder { color:#b8ab8a; }
             <button class="btn" id="go" ${state.phase==='loading' ? 'disabled' : ''}>${state.phase==='loading' ? 'Thinking…' : 'Begin'}</button>
           </div>
         </div>
+        ${quotaLine()}
         ${state.phase === 'loading' ? `<div class="loading"><span class="dot"></span><span class="dot"></span><span class="dot"></span> Mapping out a path, not the destination</div>` : ''}
         ${state.errorMsg ? `<p class="error">${esc(state.errorMsg)}</p>` : ''}
       `;
@@ -692,18 +740,14 @@ input.field::placeholder { color:#b8ab8a; }
     if (state.validated[key] === clean) return { valid: true };
     try {
       const step = kind === 'step' ? state.steps[idx] : null;
-      const res = await fetch('/api/check-answer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind,
-          question: state.question,
-          subject: state.subject,
-          profile: state.profile,
-          stepLabel: step ? step.label : '',
-          stepPrompt: step ? step.prompt : '',
-          answer: clean
-        })
+      const res = await authedFetch('/api/check-answer', {
+        kind,
+        question: state.question,
+        subject: state.subject,
+        profile: state.profile,
+        stepLabel: step ? step.label : '',
+        stepPrompt: step ? step.prompt : '',
+        answer: clean
       });
       const data = await res.json();
       if (!res.ok) return { valid: true };  // if the check itself fails, don't block the learner
@@ -717,6 +761,22 @@ input.field::placeholder { color:#b8ab8a; }
 
   async function onBegin() {
     if (!state.question.trim()) return;
+    if (!sb) {
+      state.errorMsg = "Sign-in isn't available right now. Check your connection and refresh the page.";
+      render();
+      return;
+    }
+    if (!state.user) {
+      openAuth('signup');
+      state.authMsg = 'Create a free account to start. You get 10 free questions.';
+      render();
+      return;
+    }
+    if (state.quota && !state.quota.paid && state.quota.used >= state.quota.limit) {
+      state.phase = 'paywall';
+      render();
+      return;
+    }
     state.phase = 'loading';
     state.errorMsg = '';
     render();
@@ -738,9 +798,22 @@ input.field::placeholder { color:#b8ab8a; }
       state.historyId = null;
       state.validated = {};
       state.answerError = null;
+      if (guide.quota) state.quota = guide.quota;
       state.phase = 'guide';
       saveNewHistory();
     } catch (err) {
+      if (err.limit) {
+        if (err.quota) state.quota = err.quota;
+        state.phase = 'paywall';
+        render();
+        return;
+      }
+      if (err.signIn) {
+        openAuth('signin');
+        state.errorMsg = 'Please sign in to continue.';
+        render();
+        return;
+      }
       state.phase = 'intro';
       state.errorMsg = 'Could not build a guide just now (' + err.message + ') — mind trying again?';
     }
@@ -853,12 +926,13 @@ input.field::placeholder { color:#b8ab8a; }
         state.user = session.user;
         applyUserProfile();
         render();
+        refreshQuota();
       }
     }).catch(() => {});
     sb.auth.onAuthStateChange((event, session) => {
       const u = session && session.user ? session.user : null;
       const changed = (u && u.id) !== (state.user && state.user.id);
-      if (changed) { state.user = u; render(); }
+      if (changed) { state.user = u; if (!u) state.quota = null; render(); if (u) refreshQuota(); }
     });
   }
 
@@ -950,6 +1024,7 @@ input.field::placeholder { color:#b8ab8a; }
       } else {
         state.user = session.user;
         applyUserProfile();
+        refreshQuota();
         state.authBusy = false;
         leaveAuthOrHistory();
         return;
@@ -964,6 +1039,7 @@ input.field::placeholder { color:#b8ab8a; }
   async function signOut() {
     try { await sb.auth.signOut(); } catch (e) {}
     state.user = null;
+    state.quota = null;
     state.history = [];
     state.historyId = null;
     if (state.phase === 'history') state.phase = 'intro';
