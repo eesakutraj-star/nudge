@@ -261,14 +261,40 @@ textarea.input::placeholder { color: #b8ab8a; }
 }
 
 .restart { margin-top: 40px; display: flex; justify-content: center; }
+
+.btn.on-dark { background:var(--accent); color:var(--ink); }
+.btn.on-dark:hover { background:#e6a24f; }
+.acctbar { display:flex; justify-content:flex-end; align-items:center; gap:16px; flex-wrap:wrap; margin:0 0 22px; font-family:'IBM Plex Mono',monospace; font-size:12px; color:var(--text-paper-dim); }
+.acctbar .ghost { color:var(--text-paper-dim); }
+.acctbar .who { max-width:46vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+input.field { width:calc(100% - 62px); margin-left:62px; height:44px; border:none; background:transparent; font-family:'Fraunces',serif; font-size:18px; color:var(--text-ink); outline:none; }
+input.field::placeholder { color:#b8ab8a; }
+.hitem { background:var(--ink-soft); border:1px solid #3a4258; border-radius:3px; padding:14px 16px; margin-bottom:12px; }
+.hitem-q { font-family:'Fraunces',serif; font-size:17px; line-height:1.4; margin:0 0 6px; }
+.hmeta { font-family:'IBM Plex Mono',monospace; font-size:11px; letter-spacing:.04em; color:var(--text-paper-dim); margin:0; }
+.hmeta .ok { color:var(--sage); }
+.hbtns { display:flex; gap:16px; margin-top:10px; }
+.hbtns .ghost { color:var(--text-paper-dim); }
+.hsteps { margin-top:12px; padding-top:12px; border-top:1px dashed #3a4258; }
+.hsteps p { margin:0 0 10px; font-size:14px; line-height:1.5; color:var(--text-paper-dim); }
+.hsteps b { color:var(--accent); font-family:'IBM Plex Mono',monospace; font-weight:500; font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+.info { font-size:13px; color:var(--sage); margin-top:12px; font-family:'IBM Plex Mono',monospace; }
 </style>
 </head>
 <body>
 <div class="wrap" id="app"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.39.7/dist/umd/supabase.js"></script>
 <script>
 (function() {
   const root = document.getElementById('app');
+
+  const SUPABASE_URL = 'https://aunhlgtpzepefxschexm.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_NlA5TYnOK1PgFEnjqtzFlw_io98Jze4';
+  let sb = null;
+  try {
+    if (window.supabase && window.supabase.createClient) sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  } catch (e) { sb = null; }
 
   const savedProfile = (() => {
     try { return JSON.parse(localStorage.getItem('sq-profile') || 'null'); } catch (e) { return null; }
@@ -290,6 +316,16 @@ textarea.input::placeholder { color: #b8ab8a; }
     profileChecking: false,
     subject: '',
     speakingIdx: null,
+    user: null,
+    returnPhase: 'intro',
+    authMode: 'signin',
+    authEmail: '',
+    authBusy: false,
+    authMsg: '',
+    historyId: null,
+    history: [],
+    historyLoading: false,
+    openHistoryId: null,
     continuing: false,          // loading state for the "easier round" call
     roundStarts: [],            // indices in state.steps where a new (easier) round begins
     errorMsg: ''
@@ -350,6 +386,12 @@ textarea.input::placeholder { color: #b8ab8a; }
   }
 
   function render() {
+    if (state.phase === 'auth') renderAuth();
+    else if (state.phase === 'history') renderHistory();
+    else { renderMain(); addAccountBar(); }
+  }
+
+  function renderMain() {
     if (state.phase === 'profile') {
       root.innerHTML = `
         <p class="eyebrow">Nudge — before we begin</p>
@@ -371,7 +413,7 @@ textarea.input::placeholder { color: #b8ab8a; }
           <textarea class="input" id="p-age" style="min-height:auto;height:44px;" placeholder="e.g. 14" inputmode="numeric">${esc(state.profile.age)}</textarea>
         </div>
         <div class="btn-row" style="margin-left:0;">
-          <button class="btn" id="p-continue" ${state.profileChecking ? 'disabled' : ''}>${state.profileChecking ? 'Checking…' : 'Continue'}</button>
+          <button class="btn on-dark" id="p-continue" ${state.profileChecking ? 'disabled' : ''}>${state.profileChecking ? 'Checking…' : 'Continue'}</button>
         </div>
         ${state.errorMsg ? `<p class="error">${esc(state.errorMsg)}</p>` : ''}
       `;
@@ -449,6 +491,7 @@ textarea.input::placeholder { color: #b8ab8a; }
         state.profileChecking = false;
         state.errorMsg = '';
         localStorage.setItem('sq-profile', JSON.stringify(state.profile));
+        saveProfileToAccount();
         state.phase = 'intro';
         render();
       });
@@ -549,9 +592,9 @@ textarea.input::placeholder { color: #b8ab8a; }
       const checkBtn = document.getElementById('check');
       if (checkBtn) checkBtn.addEventListener('click', onCheck);
       const yesBtn = document.getElementById('understood-yes');
-      if (yesBtn) yesBtn.addEventListener('click', () => { state.understood = true; render(); });
+      if (yesBtn) yesBtn.addEventListener('click', () => { state.understood = true; updateHistory(true); render(); });
       const noBtn = document.getElementById('understood-no');
-      if (noBtn) noBtn.addEventListener('click', onContinueEasier);
+      if (noBtn) noBtn.addEventListener('click', () => { updateHistory(false); onContinueEasier(); });
     }
   }
 
@@ -630,7 +673,9 @@ textarea.input::placeholder { color: #b8ab8a; }
       state.reflection = '';
       state.feedback = '';
       state.recommendContinue = false;
+      state.historyId = null;
       state.phase = 'guide';
+      saveNewHistory();
     } catch (err) {
       state.phase = 'intro';
       state.errorMsg = 'Could not build a guide just now (' + err.message + ') — mind trying again?';
@@ -667,6 +712,7 @@ textarea.input::placeholder { color: #b8ab8a; }
       state.feedback = '';
       state.recommendContinue = false;
       state.understood = null;
+      updateHistory();
     } catch (err) {
       state.errorMsg = 'Could not get an easier round just now (' + err.message + ') — mind trying again?';
     }
@@ -688,10 +734,258 @@ textarea.input::placeholder { color: #b8ab8a; }
     state.understood = null;
     state.continuing = false;
     state.roundStarts = [];
+    state.historyId = null;
     state.errorMsg = '';
     render();
   }
 
+  // ---------- accounts and saved history ----------
+
+  function friendlyAuthError(err) {
+    const m = (err && err.message) ? err.message : 'Something went wrong.';
+    if (/invalid login/i.test(m)) return "That email and password don't match. Try again, or create an account.";
+    if (/already registered|already been registered/i.test(m)) return 'That email already has an account. Try signing in instead.';
+    if (/password/i.test(m) && /6|short|least/i.test(m)) return 'Choose a password with at least 6 characters.';
+    if (/rate limit|too many/i.test(m)) return 'Too many tries just now. Wait a minute and try again.';
+    if (/api key/i.test(m)) return 'The account service rejected this app. Tell the app owner: ' + m;
+    return m;
+  }
+
+  function profileIsComplete() {
+    return !!(state.profile.country && state.profile.year && state.profile.age);
+  }
+
+  function applyUserProfile() {
+    const p = state.user && state.user.user_metadata && state.user.user_metadata.profile;
+    if (p && p.country && p.year && p.age) {
+      state.profile = { country: p.country, year: p.year, age: p.age };
+      try { localStorage.setItem('sq-profile', JSON.stringify(state.profile)); } catch (e) {}
+      if (state.phase === 'profile') state.phase = 'intro';
+    } else if (profileIsComplete()) {
+      saveProfileToAccount();
+    }
+  }
+
+  function saveProfileToAccount() {
+    if (!sb || !state.user || !profileIsComplete()) return;
+    try { sb.auth.updateUser({ data: { profile: state.profile } }); } catch (e) {}
+  }
+
+  function initAuth() {
+    if (!sb) return;
+    sb.auth.getSession().then(res => {
+      const session = res && res.data && res.data.session;
+      if (session && session.user) {
+        state.user = session.user;
+        applyUserProfile();
+        render();
+      }
+    }).catch(() => {});
+    sb.auth.onAuthStateChange((event, session) => {
+      const u = session && session.user ? session.user : null;
+      const changed = (u && u.id) !== (state.user && state.user.id);
+      if (changed) { state.user = u; render(); }
+    });
+  }
+
+  function addAccountBar() {
+    if (!sb) return;
+    const html = state.user
+      ? `<div class="acctbar"><span class="who">${esc(state.user.email || 'Signed in')}</span><button class="ghost" id="acct-history">History</button><button class="ghost" id="acct-out">Sign out</button></div>`
+      : `<div class="acctbar"><button class="ghost" id="acct-in">Sign in to save your history</button></div>`;
+    root.insertAdjacentHTML('afterbegin', html);
+    const goIn = document.getElementById('acct-in');
+    if (goIn) goIn.addEventListener('click', () => openAuth('signin'));
+    const hist = document.getElementById('acct-history');
+    if (hist) hist.addEventListener('click', openHistory);
+    const out = document.getElementById('acct-out');
+    if (out) out.addEventListener('click', signOut);
+  }
+
+  function rememberReturn() {
+    state.returnPhase = (state.phase === 'auth' || state.phase === 'history' || state.phase === 'loading') ? 'intro' : state.phase;
+  }
+
+  function openAuth(mode) {
+    stopSpeaking();
+    rememberReturn();
+    state.authMode = mode || 'signin';
+    state.authMsg = '';
+    state.errorMsg = '';
+    state.phase = 'auth';
+    render();
+  }
+
+  function leaveAuthOrHistory() {
+    state.errorMsg = '';
+    state.authMsg = '';
+    state.phase = state.returnPhase || 'intro';
+    if (state.phase === 'profile' && profileIsComplete()) state.phase = 'intro';
+    render();
+  }
+
+  function renderAuth() {
+    const signup = state.authMode === 'signup';
+    root.innerHTML = `
+      <p class="eyebrow">Nudge — your account</p>
+      <h1 class="title">${signup ? 'Create your account.' : 'Welcome back.'}</h1>
+      <p class="sub">${signup ? 'Save every question you work through, and pick it up again on any device.' : 'Sign in to see your saved questions.'}</p>
+      <div class="card">
+        <p class="label">Email</p>
+        <input class="field" id="a-email" type="email" autocomplete="email" inputmode="email" autocapitalize="none" placeholder="name@example.com" value="${esc(state.authEmail)}">
+      </div>
+      <div class="card" style="margin-top:18px;">
+        <p class="label">Password</p>
+        <input class="field" id="a-pass" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" placeholder="At least 6 characters">
+      </div>
+      <div class="btn-row" style="margin-left:0;display:flex;gap:18px;align-items:center;flex-wrap:wrap;">
+        <button class="btn on-dark" id="a-go" ${state.authBusy ? 'disabled' : ''}>${state.authBusy ? 'Working…' : (signup ? 'Create account' : 'Sign in')}</button>
+        <button class="ghost" id="a-switch" style="color:var(--text-paper-dim);">${signup ? 'Already have an account? Sign in' : 'New here? Create an account'}</button>
+      </div>
+      ${state.errorMsg ? `<p class="error">${esc(state.errorMsg)}</p>` : ''}
+      ${state.authMsg ? `<p class="info">${esc(state.authMsg)}</p>` : ''}
+      <div class="restart"><button class="ghost" id="a-back" style="color:var(--text-paper-dim);">Back</button></div>
+    `;
+    const emailEl = document.getElementById('a-email');
+    const passEl = document.getElementById('a-pass');
+    emailEl.addEventListener('input', e => state.authEmail = e.target.value);
+    const submit = () => submitAuth(emailEl.value.trim(), passEl.value);
+    document.getElementById('a-go').addEventListener('click', submit);
+    passEl.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+    document.getElementById('a-switch').addEventListener('click', () => { state.authMode = signup ? 'signin' : 'signup'; state.errorMsg = ''; state.authMsg = ''; render(); });
+    document.getElementById('a-back').addEventListener('click', leaveAuthOrHistory);
+  }
+
+  async function submitAuth(email, password) {
+    state.authEmail = email;
+    state.errorMsg = '';
+    state.authMsg = '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { state.errorMsg = 'Enter a valid email address.'; render(); return; }
+    if (password.length < 6) { state.errorMsg = 'Choose a password with at least 6 characters.'; render(); return; }
+    state.authBusy = true;
+    render();
+    try {
+      const res = state.authMode === 'signup'
+        ? await sb.auth.signUp({ email, password })
+        : await sb.auth.signInWithPassword({ email, password });
+      if (res.error) throw res.error;
+      const session = res.data && res.data.session;
+      if (!session) {
+        state.authMode = 'signin';
+        state.authMsg = 'Account created. Check your email to confirm it, then sign in.';
+      } else {
+        state.user = session.user;
+        applyUserProfile();
+        state.authBusy = false;
+        leaveAuthOrHistory();
+        return;
+      }
+    } catch (err) {
+      state.errorMsg = friendlyAuthError(err);
+    }
+    state.authBusy = false;
+    render();
+  }
+
+  async function signOut() {
+    try { await sb.auth.signOut(); } catch (e) {}
+    state.user = null;
+    state.history = [];
+    state.historyId = null;
+    if (state.phase === 'history') state.phase = 'intro';
+    render();
+  }
+
+  function stepsWithNotes() {
+    return state.steps.map((s, i) => ({ label: s.label, prompt: s.prompt, hint: s.hint, note: (state.notes[i] || '') }));
+  }
+
+  async function saveNewHistory() {
+    if (!sb || !state.user) return;
+    try {
+      const res = await sb.from('history')
+        .insert({ question: state.question.trim(), subject: state.subject || null, reframe: state.reframe || null, steps: stepsWithNotes() })
+        .select('id').single();
+      if (res && res.data && res.data.id) state.historyId = res.data.id;
+    } catch (e) { /* saving is best-effort; the guide still works */ }
+  }
+
+  async function updateHistory(understood) {
+    if (!sb || !state.user || !state.historyId) return;
+    const row = { steps: stepsWithNotes() };
+    if (typeof understood === 'boolean') row.understood = understood;
+    try { await sb.from('history').update(row).eq('id', state.historyId); } catch (e) {}
+  }
+
+  async function openHistory() {
+    stopSpeaking();
+    rememberReturn();
+    state.errorMsg = '';
+    state.openHistoryId = null;
+    state.phase = 'history';
+    state.historyLoading = true;
+    render();
+    try {
+      const res = await sb.from('history')
+        .select('id,question,subject,reframe,steps,understood,created_at')
+        .order('created_at', { ascending: false }).limit(50);
+      if (res.error) throw res.error;
+      state.history = res.data || [];
+    } catch (err) {
+      state.errorMsg = "Couldn't load your history just now. Try again in a moment.";
+    }
+    state.historyLoading = false;
+    if (state.phase === 'history') render();
+  }
+
+  function renderHistory() {
+    const items = state.history.map(h => {
+      const open = state.openHistoryId === h.id;
+      const date = new Date(h.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+      const meta = [date, h.subject ? esc(h.subject) : '', h.understood === true ? '<span class="ok">understood</span>' : ''].filter(Boolean).join(' · ');
+      const steps = open ? `<div class="hsteps">${(h.steps || []).map((s, i) =>
+        `<p><b>${i + 1}. ${esc(s.label)}</b><br>${esc(s.prompt)}${s.note ? `<br><i>Your thinking: ${esc(s.note)}</i>` : ''}</p>`).join('')}</div>` : '';
+      return `<div class="hitem">
+        <p class="hitem-q">${esc(h.question)}</p>
+        <p class="hmeta">${meta}</p>
+        <div class="hbtns">
+          <button class="ghost" data-h-toggle="${esc(h.id)}">${open ? 'Hide steps' : 'View steps'}</button>
+          <button class="ghost" data-h-ask="${esc(h.id)}">Ask again</button>
+          <button class="ghost" data-h-del="${esc(h.id)}">Delete</button>
+        </div>
+        ${steps}
+      </div>`;
+    }).join('');
+    root.innerHTML = `
+      <p class="eyebrow">Nudge — your history</p>
+      <h1 class="title">Questions you've worked through.</h1>
+      ${state.historyLoading ? `<div class="loading"><span class="dot"></span><span class="dot"></span><span class="dot"></span> Loading</div>` : ''}
+      ${!state.historyLoading && !state.history.length && !state.errorMsg ? `<p class="sub">Nothing saved yet. Ask a question and it will appear here.</p>` : ''}
+      ${state.errorMsg ? `<p class="error">${esc(state.errorMsg)}</p>` : ''}
+      ${items}
+      <div class="restart"><button class="ghost" id="h-back" style="color:var(--text-paper-dim);">Back</button></div>
+    `;
+    document.getElementById('h-back').addEventListener('click', leaveAuthOrHistory);
+    root.querySelectorAll('[data-h-toggle]').forEach(b => b.addEventListener('click', () => {
+      const id = b.dataset.hToggle; state.openHistoryId = state.openHistoryId === id ? null : id; render();
+    }));
+    root.querySelectorAll('[data-h-ask]').forEach(b => b.addEventListener('click', () => {
+      const h = state.history.find(x => x.id === b.dataset.hAsk);
+      if (!h) return;
+      state.question = h.question; state.subject = h.subject || ''; state.phase = 'intro'; render();
+    }));
+    root.querySelectorAll('[data-h-del]').forEach(b => b.addEventListener('click', async () => {
+      const id = b.dataset.hDel;
+      if (!confirm('Delete this saved question?')) return;
+      try {
+        const res = await sb.from('history').delete().eq('id', id);
+        if (res && res.error) throw res.error;
+        state.history = state.history.filter(x => x.id !== id);
+      } catch (e) { state.errorMsg = "Couldn't delete that just now. Try again."; }
+      render();
+    }));
+  }
+  initAuth();
   render();
 })();
 
